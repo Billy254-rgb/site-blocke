@@ -6,73 +6,102 @@ app.use(express.json());
 
 const API_KEY = process.env.NEXTDNS_API_KEY;
 const PROFILE_ID = process.env.NEXTDNS_PROFILE_ID;
+const BASE = `https://api.nextdns.io/profiles/${PROFILE_ID}`;
 
-const headers = {
-  'X-Api-Key': API_KEY,
-  'Content-Type': 'application/json'
+// Sites that NextDNS can also block as whole apps (web + app servers)
+const SERVICES = {
+  'youtube.com': 'youtube',
+  'tiktok.com': 'tiktok',
+  'instagram.com': 'instagram',
+  'facebook.com': 'facebook',
+  'snapchat.com': 'snapchat',
+  'whatsapp.com': 'whatsapp',
+  'twitter.com': 'twitter',
+  'x.com': 'twitter',
+  'reddit.com': 'reddit',
+  'netflix.com': 'netflix',
+  'telegram.org': 'telegram',
+  'discord.com': 'discord',
+  'twitch.tv': 'twitch',
+  'chatgpt.com': 'chatgpt'
 };
 
-// Extra domains mobile apps use to load videos and feeds
-const APP_DOMAINS = {
-  'youtube.com': ['youtube.com', 'youtu.be', 'youtubei.googleapis.com', 'googlevideo.com', 'ytimg.com'],
-  'tiktok.com': ['tiktok.com', 'tiktokv.com', 'tiktokcdn.com', 'musical.ly'],
-  'instagram.com': ['instagram.com', 'cdninstagram.com', 'ig.me']
-};
+const timers = new Map();
+
+// "https://www.YouTube.com/watch" or "youtube" -> "youtube.com"
+function cleanDomain(input) {
+  let d = String(input).trim().toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .split(/[/?#]/)[0]
+    .replace(/^(www|m)\./, '');
+  if (!d.includes('.')) {
+    d = Object.keys(SERVICES).find(k => SERVICES[k] === d) || d;
+  }
+  return d;
+}
+
+async function nextdns(method, url, body) {
+  const res = await fetch(BASE + url, {
+    method,
+    headers: { 'X-Api-Key': API_KEY, 'Content-Type': 'application/json' },
+    body: body && JSON.stringify(body)
+  });
+  const text = await res.text();
+  // NextDNS can report errors inside a successful response
+  const ok = res.ok && !text.includes('"errors"');
+  if (!ok) console.error(method, url, res.status, text);
+  return ok;
+}
+
+// Add an entry, or switch it back on if it is already in the list
+async function block(list, id) {
+  return (await nextdns('POST', list, { id, active: true })) ||
+         (await nextdns('PATCH', `${list}/${encodeURIComponent(id)}`, { active: true }));
+}
 
 app.get('/', (req, res) => {
   res.sendFile(path.join(__dirname, 'index.html'));
 });
 
 app.post('/lock', async (req, res) => {
-  let { domain, minutes } = req.body;
-  if (!domain || !minutes || minutes <= 0) {
-    return res.status(400).json({ message: 'Invalid domain or timer duration.' });
+  const domain = cleanDomain(req.body.domain || '');
+  const minutes = Number(req.body.minutes);
+
+  if (!domain.includes('.') || !(minutes > 0 && minutes <= 10080)) {
+    return res.status(400).json({ message: 'Enter a site like youtube.com and 1 to 10080 minutes.' });
   }
 
-  // Clean input (e.g., "youtube.com" -> service ID "youtube")
-  domain = domain.replace(/^https?:\/\//, '').replace(/^www\./, '').split('/')[0];
-  const serviceId = domain.split('.')[0];
-  const domainsToBlock = APP_DOMAINS[domain] || [domain];
-
   try {
-    // 1. Block via NextDNS Parental Control Services (blocks apps + web)
-    await fetch(`https://api.nextdns.io/profiles/${PROFILE_ID}/parentalControl/services`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ id: serviceId, active: true })
-    });
+    const service = SERVICES[domain];
+    const entries = [['/denylist', domain]];
+    if (service) entries.push(['/parentalControl/services', service]);
 
-    // 2. Also add specific app API/video domains to Denylist
-    for (const d of domainsToBlock) {
-      await fetch(`https://api.nextdns.io/profiles/${PROFILE_ID}/denylist`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ id: d, active: true })
-      });
+    const results = [];
+    for (const [list, id] of entries) results.push(await block(list, id));
+
+    // Set the unlock timer even if only one of the two blocks worked
+    if (results.some(Boolean)) {
+      clearTimeout(timers.get(domain));
+      timers.set(domain, setTimeout(async () => {
+        for (const [list, id] of entries) {
+          try {
+            await nextdns('DELETE', `${list}/${encodeURIComponent(id)}`);
+          } catch (err) {
+            console.error('Error unlocking:', id, err);
+          }
+        }
+      }, minutes * 60 * 1000));
     }
 
-    // 3. Schedule automatic unlock
-    setTimeout(async () => {
-      try {
-        await fetch(`https://api.nextdns.io/profiles/${PROFILE_ID}/parentalControl/services/${encodeURIComponent(serviceId)}`, {
-          method: 'DELETE',
-          headers: { 'X-Api-Key': API_KEY }
-        });
+    if (!results.every(Boolean)) {
+      return res.status(500).json({ message: 'NextDNS did not accept the whole block. Check the Render logs.' });
+    }
 
-        for (const d of domainsToBlock) {
-          await fetch(`https://api.nextdns.io/profiles/${PROFILE_ID}/denylist/${encodeURIComponent(d)}`, {
-            method: 'DELETE',
-            headers: { 'X-Api-Key': API_KEY }
-          });
-        }
-      } catch (err) {
-        console.error('Error unlocking:', err);
-      }
-    }, minutes * 60 * 1000);
-
-    res.json({ message: `Locked ${domain} (web + app) for ${minutes} minutes!` });
+    const what = service ? 'website and app' : 'website';
+    res.json({ message: `Locked ${domain} (${what}) for ${minutes} minutes!` });
   } catch (error) {
-    res.status(500).json({ message: 'Error communicating with NextDNS.' });
+    console.error(error);
+    res.status(500).json({ message: 'Server error while communicating with NextDNS.' });
   }
 });
 
